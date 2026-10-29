@@ -50,6 +50,14 @@ pub enum IpcCommand {
     // Windows (WFP, dynamic session) first.
     #[strum(serialize = "/killswitch")]
     KillSwitch,
+    // Egress guard (TUN): keep IP forwarding and weak host send off on the
+    // physical interface the core's traffic leaves through. With either on
+    // (ICS, Mobile Hotspot), Windows ignores the core's IP_UNICAST_IF binding
+    // and its own traffic loops back into the TUN. PUT arms or rebinds,
+    // DELETE disarms and restores the original values, GET reports the state.
+    // Windows only; elsewhere it reports `supported: false`.
+    #[strum(serialize = "/egress-guard")]
+    EgressGuard,
     #[strum(serialize = "/writer")]
     UpdateWriter,
     #[strum(serialize = "/magic")]

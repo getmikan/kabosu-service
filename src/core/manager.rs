@@ -50,6 +50,9 @@ pub struct ChildGuard {
     readers: Vec<JoinHandle<()>>,
 }
 
+/// How long a stop waits for the killed core to be gone.
+const CORE_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl ChildGuard {
     fn inner(&mut self) -> Option<&mut Child> {
         self.child.as_mut()
@@ -58,6 +61,24 @@ impl ChildGuard {
     fn take(mut self) -> Option<Child> {
         self.child.take()
     }
+
+    /// Kills the core and waits (bounded) until the process is gone. The app
+    /// starts the next core right after a stop, and on Windows that core
+    /// creates a TUN adapter with the same name and GUID: while the old process
+    /// still holds its adapter, the new one stalls for 15 s and fails.
+    async fn kill_and_wait(mut self) {
+        for reader in self.readers.drain(..) {
+            reader.abort();
+        }
+        if let Some(mut child) = self.child.take() {
+            let id = child.id();
+            match tokio::time::timeout(CORE_EXIT_TIMEOUT, child.kill()).await {
+                Ok(Ok(())) => info!("Stopped core ({id:?})"),
+                Ok(Err(e)) => warn!("Failed to kill core ({id:?}): {e}"),
+                Err(_) => warn!("Core ({id:?}) still running {CORE_EXIT_TIMEOUT:?} after kill"),
+            }
+        }
+    }
 }
 
 impl Drop for ChildGuard {
@@ -65,6 +86,8 @@ impl Drop for ChildGuard {
         for reader in self.readers.drain(..) {
             reader.abort();
         }
+        // A guard dropped without kill_and_wait (service shutdown) still kills
+        // its core, without waiting.
         if let Some(mut child) = self.child.take() {
             tokio::spawn(async move {
                 if let Err(e) = child.kill().await {
@@ -73,8 +96,6 @@ impl Drop for ChildGuard {
                     info!("Successfully killed child ({:?})", child.id());
                 }
             });
-        } else {
-            info!("No running core process found");
         }
     }
 }
@@ -121,7 +142,7 @@ impl CoreManager {
         let value = self.running_child.lock().await.take();
         if let Some(child) = value {
             info!("Core is already running, stopping existing instance");
-            drop(child);
+            child.kill_and_wait().await;
             LOGGER_MANAGER.clear_logs().await;
         }
 
@@ -177,7 +198,10 @@ impl CoreManager {
         self.stop_watchdog().await;
 
         let child_guard = self.running_child.lock().await.take();
-        drop(child_guard);
+        match child_guard {
+            Some(guard) => guard.kill_and_wait().await,
+            None => info!("No running core process found"),
+        }
 
         *self.core_start_time.lock().await = None;
 

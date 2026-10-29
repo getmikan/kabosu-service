@@ -1,4 +1,4 @@
-//! Force-removal of stale wintun TUN adapters.
+//! Force-removal of Kabosu's own stale wintun TUN adapter.
 //!
 //! Why this exists: mihomo creates its Windows TUN interface with the userspace
 //! `wintun.dll`. When the core is force-killed (an in-app update replacing the
@@ -14,45 +14,90 @@
 //! service can. This module is that removal, exposed over IPC as
 //! [`IpcCommand::RemoveTun`](super::command::IpcCommand::RemoveTun).
 //!
-//! Matching is by **driver** (the wintun driver description), not by adapter
-//! name, so it clears both the historical default name ("Meta") and any explicit
-//! name we set going forward — a name we do not have to know in advance. On the
-//! access-denied path the app has just failed to create its adapter, so no
-//! *healthy* wintun adapter is in use; removing every wintun adapter there is
-//! safe. On non-Windows there is no wintun and this is a no-op.
+//! Only our own adapter goes: a wintun adapter whose name the app passes (its
+//! TUN device, "SlothClash" by default) and that is not up, i.e. no live core
+//! holds it. Other apps use wintun too (WireGuard, Tailscale, O+Connect's
+//! vgate0), so matching by driver alone would take their adapters down. Only
+//! the device is removed, never the wintun driver package. On non-Windows there
+//! is no wintun and this is a no-op.
+
+use serde::Deserialize;
 
 /// Number of wintun adapters removed by a [`remove_tun_adapters`] call.
 pub type RemovedCount = u32;
 
-#[cfg(target_os = "windows")]
-pub async fn remove_tun_adapters() -> anyhow::Result<RemovedCount> {
-    use tokio::process::Command;
+/// The adapter name the app has always used; what an app too old to send its
+/// names gets.
+const DEFAULT_ADAPTER: &str = "SlothClash";
 
-    // A single PowerShell pass: enumerate Net-class PnP devices, keep the ones
-    // whose driver description contains "Wintun" (locale-independent — the
-    // description is not localized), and remove each by instance id via
-    // `pnputil /remove-device`. It prints one "REMOVED <id>" line per success so
-    // we can report a count without parsing pnputil's localized output.
-    //
-    // `-NonInteractive -NoProfile` keeps this deterministic under the SYSTEM
-    // token; every lookup is `-ErrorAction SilentlyContinue` so a single flaky
-    // device never aborts the sweep.
-    const SCRIPT: &str = r#"
-$ErrorActionPreference = 'SilentlyContinue'
-$removed = 0
-Get-PnpDevice -Class Net -EA SilentlyContinue | ForEach-Object {
-    $desc = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_DriverDesc' -EA SilentlyContinue).Data
-    if ($desc -like '*Wintun*') {
-        & pnputil /remove-device $_.InstanceId | Out-Null
-        if ($LASTEXITCODE -eq 0) {
-            $removed++
-            Write-Output ("REMOVED " + $_.InstanceId)
-        }
+/// Body of `DELETE /tun/remove`; apps before 0.1.1-beta.3 send none.
+#[derive(Debug, Default, Deserialize)]
+pub struct RemoveTunRequest {
+    /// Names of the app's own TUN adapters.
+    #[serde(default)]
+    pub names: Vec<String>,
+}
+
+/// The names to look for: the requested ones that are plain adapter names
+/// (they go into a PowerShell script), else the default.
+fn adapter_names(requested: &[String]) -> Vec<String> {
+    let names: Vec<String> = requested
+        .iter()
+        .map(|n| n.trim().to_string())
+        .filter(|n| {
+            !n.is_empty()
+                && n.len() <= 64
+                && n.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+        })
+        .collect();
+    if names.is_empty() {
+        vec![DEFAULT_ADAPTER.to_string()]
+    } else {
+        names
     }
 }
-Write-Output ("COUNT " + $removed)
-"#;
 
+/// One PowerShell pass over the adapters named like ours that are not up (no
+/// live core holds them) and run on the wintun driver, removing each by its PnP
+/// instance id. It prints one "REMOVED <id>" line per success and a final
+/// "COUNT <n>", so the count needs no parsing of pnputil's localized output.
+fn removal_script(names: &[String]) -> String {
+    let list = names
+        .iter()
+        .map(|n| format!("'{n}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$names = @({list})
+$removed = 0
+Get-NetAdapter -IncludeHidden -EA SilentlyContinue | Where-Object {{ $names -contains $_.Name -and $_.Status -ne 'Up' }} | ForEach-Object {{
+    $id = $_.PnPDeviceID
+    if (-not $id) {{ return }}
+    $desc = (Get-PnpDeviceProperty -InstanceId $id -KeyName 'DEVPKEY_Device_DriverDesc' -EA SilentlyContinue).Data
+    if ($desc -like '*Wintun*') {{
+        & pnputil /remove-device $id | Out-Null
+        if ($LASTEXITCODE -eq 0) {{
+            $removed++
+            Write-Output ("REMOVED " + $id)
+        }}
+    }}
+}}
+Write-Output ("COUNT " + $removed)
+"#
+    )
+}
+
+#[cfg(target_os = "windows")]
+pub async fn remove_tun_adapters(requested: &[String]) -> anyhow::Result<RemovedCount> {
+    use tokio::process::Command;
+
+    let names = adapter_names(requested);
+    // `-NonInteractive -NoProfile` keeps this deterministic under the SYSTEM
+    // token; every lookup is `-ErrorAction SilentlyContinue` so a single flaky
+    // device never aborts the pass.
     let output = Command::new("powershell.exe")
         .args([
             "-NonInteractive",
@@ -60,7 +105,7 @@ Write-Output ("COUNT " + $removed)
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
-            SCRIPT,
+            &removal_script(&names),
         ])
         .output()
         .await?;
@@ -77,22 +122,62 @@ Write-Output ("COUNT " + $removed)
     if !output.status.success() {
         // pnputil / PowerShell failing is not fatal to the caller — the app will
         // simply see the create still fail and surface its guidance. Log the
-        // detail so a failed sweep is diagnosable from the service log.
+        // detail so a failed pass is diagnosable from the service log.
         tracing::warn!(
             "remove_tun_adapters: powershell exited {:?}; stderr: {}",
             output.status.code(),
             String::from_utf8_lossy(&output.stderr).trim()
         );
     } else {
-        tracing::info!("remove_tun_adapters: removed {count} wintun adapter(s)");
+        tracing::info!("remove_tun_adapters: removed {count} stale adapter(s) named {names:?}");
     }
 
     Ok(count)
 }
 
 #[cfg(not(target_os = "windows"))]
-pub async fn remove_tun_adapters() -> anyhow::Result<RemovedCount> {
+pub async fn remove_tun_adapters(_requested: &[String]) -> anyhow::Result<RemovedCount> {
     // No wintun outside Windows — mihomo tears its own tun/utun down on stop, and
     // the app's disable-before-kill path handles the graceful case. Nothing to do.
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_plain_names_reach_the_script() {
+        let names = adapter_names(&[
+            " Kabosu TUN ".into(),
+            "x'; Remove-Item C:\\ -Recurse; '".into(),
+            "".into(),
+            "a".repeat(65),
+        ]);
+        assert_eq!(names, vec!["Kabosu TUN".to_string()]);
+        assert_eq!(adapter_names(&[]), vec![DEFAULT_ADAPTER.to_string()]);
+        assert_eq!(
+            adapter_names(&["$(evil)".into()]),
+            vec![DEFAULT_ADAPTER.to_string()]
+        );
+    }
+
+    #[test]
+    fn the_script_targets_named_stale_wintun_adapters_only() {
+        let script = removal_script(&["SlothClash".into(), "My TUN".into()]);
+        assert!(script.contains("$names = @('SlothClash','My TUN')"));
+        assert!(script.contains("$names -contains $_.Name -and $_.Status -ne 'Up'"));
+        assert!(script.contains("-like '*Wintun*'"));
+        // The device is removed, never the driver package.
+        assert!(script.contains("pnputil /remove-device"));
+        assert!(!script.contains("delete-driver"));
+        assert!(!script.contains("Get-PnpDevice -Class Net"));
+    }
+
+    #[test]
+    fn an_old_app_without_a_body_gets_the_default_name() {
+        let req: RemoveTunRequest = serde_json::from_str("{}").unwrap();
+        assert!(req.names.is_empty());
+        assert_eq!(adapter_names(&req.names), vec![DEFAULT_ADAPTER.to_string()]);
+    }
 }

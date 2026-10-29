@@ -2,6 +2,7 @@ use super::state::IpcState;
 use crate::core::auth::ipc_request_context_to_auth_context;
 use crate::core::logger::set_or_update_writer;
 use crate::core::manager::{CORE_MANAGER, LOGGER_MANAGER};
+use crate::core::egress_guard::EgressGuardRequest;
 use crate::core::killswitch::KillSwitchRequest;
 use crate::core::structure::{CorpEnsureDriverRequest, CorpVpnStartRequest, Response};
 use crate::{ClashConfig, IpcCommand, VERSION, WriterConfig};
@@ -18,6 +19,9 @@ pub async fn run_ipc_server() -> Result<JoinHandle<Result<()>>> {
     // Reap any corp-VPN resolver overrides a previous crashed run left behind, so
     // a stale corp-domain DNS entry never survives a service restart.
     super::corp_vpn::sweep_orphans().await;
+    // Likewise put back interface settings the egress guard of a crashed run
+    // turned off.
+    super::egress_guard::recover().await;
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let (done_tx, done_rx) = oneshot::channel::<()>();
@@ -80,6 +84,7 @@ pub async fn run_ipc_server() -> Result<JoinHandle<Result<()>>> {
 
 pub async fn stop_ipc_server() -> Result<()> {
     CORE_MANAGER.lock().await.stop_core().await.ok();
+    super::egress_guard::disarm().await.ok();
 
     if let Some(sender) = IpcState::global().lock().await.take_sender().await {
         let _ = sender.send(());
@@ -430,14 +435,18 @@ fn create_ipc_router() -> Result<Router> {
         .delete(IpcCommand::RemoveTun.as_ref(), |ctx| async move {
             trace!("Received RemoveTun command");
             ipc_request_context_to_auth_context(&ctx)?;
-            // Best-effort: a failed sweep is not a server error. The app only
-            // calls this to recover a stuck adapter and will surface its own
+            // Best-effort: a failed removal is not a server error. The app only
+            // calls this to recover its stuck adapter and will surface its own
             // guidance if the create still fails, so we always answer 200 and
-            // report how many adapters were removed in `data`.
-            let removed = super::tun_cleanup::remove_tun_adapters()
+            // report how many adapters were removed in `data`. An app that sends
+            // no body (older than 0.1.1-beta.3) gets the default adapter name.
+            let req = ctx
+                .json::<super::tun_cleanup::RemoveTunRequest>()
+                .unwrap_or_default();
+            let removed = super::tun_cleanup::remove_tun_adapters(&req.names)
                 .await
                 .unwrap_or_else(|e| {
-                    tracing::warn!("RemoveTun sweep failed: {e}");
+                    tracing::warn!("RemoveTun failed: {e}");
                     0
                 });
             let json_value = Response {
@@ -454,7 +463,7 @@ fn create_ipc_router() -> Result<Router> {
             trace!("Received KillSwitch enable command");
             ipc_request_context_to_auth_context(&ctx)?;
             match ctx.json::<KillSwitchRequest>() {
-                Ok(req) => Ok(killswitch_response(super::killswitch::enable(req).await)?),
+                Ok(req) => status_response("kill switch", super::killswitch::enable(req).await),
                 Err(e) => Ok(HttpResponse::builder()
                     .status(StatusCode::BAD_REQUEST)
                     .text(format!("Invalid JSON: {e}"))
@@ -464,11 +473,31 @@ fn create_ipc_router() -> Result<Router> {
         .delete(IpcCommand::KillSwitch.as_ref(), |ctx| async move {
             trace!("Received KillSwitch disable command");
             ipc_request_context_to_auth_context(&ctx)?;
-            killswitch_response(super::killswitch::disable().await)
+            status_response("kill switch", super::killswitch::disable().await)
         })
         .get(IpcCommand::KillSwitch.as_ref(), |ctx| async move {
             ipc_request_context_to_auth_context(&ctx)?;
-            killswitch_response(Ok(super::killswitch::status().await))
+            status_response("kill switch", Ok(super::killswitch::status().await))
+        })
+        .put(IpcCommand::EgressGuard.as_ref(), |ctx| async move {
+            trace!("Received EgressGuard arm command");
+            ipc_request_context_to_auth_context(&ctx)?;
+            match ctx.json::<EgressGuardRequest>() {
+                Ok(req) => status_response("egress guard", super::egress_guard::arm(req).await),
+                Err(e) => Ok(HttpResponse::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .text(format!("Invalid JSON: {e}"))
+                    .build()),
+            }
+        })
+        .delete(IpcCommand::EgressGuard.as_ref(), |ctx| async move {
+            trace!("Received EgressGuard disarm command");
+            ipc_request_context_to_auth_context(&ctx)?;
+            status_response("egress guard", super::egress_guard::disarm().await)
+        })
+        .get(IpcCommand::EgressGuard.as_ref(), |ctx| async move {
+            ipc_request_context_to_auth_context(&ctx)?;
+            status_response("egress guard", Ok(super::egress_guard::status().await))
         })
         .post(IpcCommand::StartCorpVpn.as_ref(), |ctx| async move {
             trace!("Received StartCorpVpn command");
@@ -554,8 +583,11 @@ fn create_ipc_router() -> Result<Router> {
     Ok(router)
 }
 
-fn killswitch_response(
-    result: anyhow::Result<super::killswitch::KillSwitchStatus>,
+/// Answer of the kill switch and egress guard endpoints: their status, or why
+/// the request failed.
+fn status_response<T: serde::Serialize>(
+    what: &str,
+    result: anyhow::Result<T>,
 ) -> Result<HttpResponse> {
     Ok(match result {
         Ok(status) => HttpResponse::builder()
@@ -567,12 +599,12 @@ fn killswitch_response(
             })?
             .build(),
         Err(e) => {
-            tracing::warn!("kill switch: {e}");
+            tracing::warn!("{what}: {e}");
             HttpResponse::builder()
                 .status(StatusCode::SERVICE_UNAVAILABLE)
                 .json(&Response::<()> {
                     code: 1,
-                    message: format!("kill switch: {e}"),
+                    message: format!("{what}: {e}"),
                     data: None,
                 })?
                 .build()

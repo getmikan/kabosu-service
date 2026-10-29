@@ -1,6 +1,6 @@
 [package]
 name = "sloth_clash_service_ipc"
-version = "2.6.0"
+version = "2.7.0"
 edition = "2024"
 authors = ["Tunglies"]
 license = "GPL-3.0"
@@ -111,6 +111,7 @@ windows-sys = { version = "0.61", optional = true, features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_System_Rpc",
 ] }

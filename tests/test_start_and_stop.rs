@@ -78,12 +78,12 @@ mod tests {
     // answer 200, reporting how many adapters it removed — exactly what the app
     // relies on to decide whether to retry the TUN create.
     //
-    // On Windows the handler runs a REAL PnP sweep that removes every wintun
-    // adapter, which would drop a live VPN if the box happens to be connected
-    // while `cargo test` runs. So the destructive call is opt-in there via
-    // SLOTH_TEST_REMOVE_TUN=1; without it we only assert the route exists (a bad
-    // path would 404, not time out). On non-Windows the handler is a no-op, so
-    // the full contract is always exercised in CI.
+    // On Windows the handler runs a REAL PnP pass. It only removes stale wintun
+    // adapters with the names it is given, and the test passes a name nothing
+    // uses, but it still drives PowerShell and pnputil on the box, so the call is
+    // opt-in there via SLOTH_TEST_REMOVE_TUN=1; without it we only assert the
+    // route exists (a bad path would 404, not time out). On non-Windows the
+    // handler is a no-op, so the full contract is always exercised in CI.
     #[tokio::test]
     #[serial]
     async fn test_remove_tun_endpoint_is_reachable() {
@@ -107,7 +107,7 @@ mod tests {
 
         assert!(connect().await.is_ok(), "should connect before RemoveTun");
 
-        let resp = remove_tun().await;
+        let resp = remove_tun(&["KabosuTestNoSuchAdapter"]).await;
         assert!(
             resp.is_ok(),
             "RemoveTun should answer, got {:?}",
@@ -119,6 +119,43 @@ mod tests {
             resp.data.is_some(),
             "RemoveTun should report a removed-adapter count"
         );
+
+        let _ = stop_ipc_server().await;
+        let _ = server_handle.await;
+        #[cfg(windows)]
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+
+    // Reading the egress guard is side-effect free, so unlike RemoveTun it runs
+    // everywhere: the route must exist, authenticate and report an idle guard
+    // (the app arms it only while a TUN session is up).
+    #[tokio::test]
+    #[serial]
+    async fn test_egress_guard_status_endpoint() {
+        use sloth_clash_service_ipc::{connect, egress_guard_status};
+
+        let _ = stop_ipc_server().await;
+        let server_handle = tokio::spawn(async {
+            let _ = run_ipc_server().await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        assert!(
+            connect().await.is_ok(),
+            "should connect before reading the guard"
+        );
+
+        let resp = egress_guard_status().await;
+        assert!(
+            resp.is_ok(),
+            "GET /egress-guard should answer, got {:?}",
+            resp.err()
+        );
+        let resp = resp.unwrap();
+        assert_eq!(resp.code, 0, "GET /egress-guard should report success");
+        let data = resp.data.expect("the guard state in data");
+        assert_eq!(data["active"], false);
+        assert_eq!(data["supported"], cfg!(windows));
 
         let _ = stop_ipc_server().await;
         let _ = server_handle.await;

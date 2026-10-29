@@ -22,6 +22,8 @@ mod tun_cleanup;
 mod corp_vpn;
 #[cfg(feature = "standalone")]
 pub mod killswitch;
+#[cfg(feature = "standalone")]
+pub mod egress_guard;
 
 #[cfg(feature = "standalone")]
 pub use server::{run_ipc_server, stop_ipc_server};

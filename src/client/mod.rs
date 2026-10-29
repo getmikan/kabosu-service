@@ -142,13 +142,27 @@ pub async fn stop_clash() -> Result<Response<()>> {
     Ok(response)
 }
 
-/// Force-remove any stale wintun TUN adapter (Windows). Returns the number
-/// removed in `data`; a no-op on other platforms answers `0`.
+/// Read the egress guard state (`GET /egress-guard`); `data.supported` is
+/// false outside Windows.
+pub async fn egress_guard_status() -> Result<Response<serde_json::Value>> {
+    let client = connect().await?;
+    let response = client
+        .get(IpcCommand::EgressGuard.as_ref())
+        .header(IPC_AUTH_HEADER_KEY, IPC_AUTH_EXPECT)
+        .send()
+        .await?
+        .json::<Response<serde_json::Value>>()?;
+    Ok(response)
+}
+
+/// Force-remove the app's own stale wintun TUN adapters, named in `names`
+/// (Windows). Returns the number removed in `data`; a no-op on other platforms
+/// answers `0`.
 ///
-/// Unlike the other calls this drives a PowerShell PnP sweep on the service
+/// Unlike the other calls this drives a PowerShell PnP pass on the service
 /// side, which routinely takes several seconds, so it uses its own client with a
 /// generous timeout instead of the shared 50 ms one that fits the fast commands.
-pub async fn remove_tun() -> Result<Response<u32>> {
+pub async fn remove_tun(names: &[&str]) -> Result<Response<u32>> {
     let client = kode_bridge::IpcHttpClient::with_config(
         IPC_PATH,
         ClientConfig {
@@ -159,9 +173,11 @@ pub async fn remove_tun() -> Result<Response<u32>> {
             ..Default::default()
         },
     )?;
+    let payload = serde_json::json!({ "names": names });
     let response = client
         .delete(IpcCommand::RemoveTun.as_ref())
         .header(IPC_AUTH_HEADER_KEY, IPC_AUTH_EXPECT)
+        .json_body(&payload)
         .send()
         .await?
         .json::<Response<u32>>()?;
