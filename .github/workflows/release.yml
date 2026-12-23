@@ -69,7 +69,12 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - os: ubuntu-latest
             target: armv7-unknown-linux-gnueabihf
-          - os: macos-latest  # Apple Silicon
+          # Apple Silicon, built on an Intel Mac: GitHub's arm64 macOS runners (macos-latest)
+          # could not be had for hours on end, while the Intel ones could. cargo builds for
+          # aarch64-apple-darwin there (the setup step below gives it clang, the SDK and
+          # macOS 11.0), nothing in this job runs the binaries, and "Check the architecture"
+          # holds them to arm64. Kabosu builds its arm64 DMG on an Intel Mac too.
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             arch: arm64
           - os: macos-15-intel  # Intel macOS
@@ -117,6 +122,21 @@ jobs:
         if: matrix.os != 'ubuntu-latest'
         run: |
           cargo build --release --target ${{ matrix.target }} --features standalone --verbose
+
+      # Both Mac targets build on the same kind of runner, so check what came out.
+      - name: Check the architecture
+        if: startsWith(matrix.os, 'macos')
+        shell: bash
+        run: |
+          set -euo pipefail
+          for bin in sloth-clash-service sloth-clash-service-install sloth-clash-service-uninstall; do
+            got=$(lipo -archs "target/${{ matrix.target }}/release/$bin")
+            echo "$bin: $got"
+            if [ "$got" != "${{ matrix.arch }}" ]; then
+              echo "::error::$bin is built for $got, not ${{ matrix.arch }}"
+              exit 1
+            fi
+          done
 
       - name: Build
         if: matrix.os == 'ubuntu-latest'
