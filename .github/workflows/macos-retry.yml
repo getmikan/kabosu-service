@@ -1,0 +1,82 @@
+# Re-runs the Mac jobs of the newest Release CI run that GitHub cancelled because
+# no hosted macOS runner took them ("The job was not acquired by Runner of type
+# hosted even after multiple attempts": the job waits about 20 minutes, never
+# starts and is cancelled). The Windows and Linux releases are out by then; a
+# successful re-run adds the Mac binaries and their notices. Ported from
+# getmikan/Kabosu's macos-retry.yml.
+#
+# Every run uploads to the same per-target tags, so only the newest Release CI
+# run is ever re-run: an older one would put older binaries over newer ones.
+# release.yml guards the same thing from its side: a new run cancels the older
+# runs still going, and a job of a run that is no longer the newest uploads
+# nothing.
+#
+# Only a run where every unsuccessful job is a macOS job cancelled before it got
+# a runner (runner 0, no steps) is re-run; a real failure is left alone. Up to
+# MAX_ATTEMPTS attempts. Woken when a Release CI run ends, and hourly for runs
+# of the last 3 days in case that wake does not come.
+
+name: macOS runner retry
+
+on:
+  workflow_run:
+    workflows: ["Release CI"]
+    types: [completed]
+  schedule:
+    - cron: '41 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: macos-retry
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MAX_ATTEMPTS: '24'
+      EVENT_RUN_ID: ${{ github.event.workflow_run.id }}
+    steps:
+      - name: Re-run Mac jobs that never got a runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          # The list is newest first, by when a run was created; a re-run keeps its place.
+          read -r id status conclusion attempt created < <(gh api \
+            "repos/$repo/actions/workflows/release.yml/runs?per_page=1" \
+            --jq '.workflow_runs[0] | [.id, .status, (.conclusion // "none"), .run_attempt, .created_at] | @tsv')
+          if [ -n "$EVENT_RUN_ID" ] && [ "$EVENT_RUN_ID" != "$id" ]; then
+            echo "run $EVENT_RUN_ID is not the newest Release CI run ($id): not re-run"
+            exit 0
+          fi
+          if [ "$status" != completed ] || [ "$conclusion" != failure ]; then
+            echo "newest run $id: $status, $conclusion: nothing to re-run"
+            exit 0
+          fi
+          if [ "$(date -u -d "$created" +%s)" -lt "$(date -u -d '3 days ago' +%s)" ]; then
+            echo "::warning::run $id started over 3 days ago ($created); re-run its Mac jobs by hand"
+            exit 0
+          fi
+          if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
+            echo "::warning::run $id reached $attempt attempts; re-run its Mac jobs by hand"
+            exit 0
+          fi
+          jobs=$(gh api "repos/$repo/actions/runs/$id/attempts/$attempt/jobs?per_page=100")
+          lib='def stuck: .conclusion == "cancelled" and (.runner_id // 0) == 0
+                 and ((.steps // []) | length) == 0 and any(.labels[]?; startswith("macos"));
+               def unsuccessful: .conclusion != "success" and .conclusion != "skipped";'
+          stuck=$(jq "$lib [.jobs[] | select(stuck)] | length" <<<"$jobs")
+          other=$(jq "$lib [.jobs[] | select(unsuccessful and (stuck | not))] | length" <<<"$jobs")
+          if [ "$stuck" -eq 0 ] || [ "$other" -ne 0 ]; then
+            echo "run $id: $stuck Mac jobs without a runner, $other other failures: not re-run"
+            exit 0
+          fi
+          echo "run $id, attempt $attempt: $stuck Mac jobs never got a runner, re-running"
+          gh api -X POST "repos/$repo/actions/runs/$id/rerun-failed-jobs"
