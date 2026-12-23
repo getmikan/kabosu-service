@@ -13,6 +13,21 @@ jobs:
   notices:
     runs-on: ubuntu-latest
     steps:
+      # Every run uploads to the same per-target tags, so a new run replaces all older
+      # ones: cancel those still going, so that a Mac job of an older run waiting for a
+      # runner cannot upload its older binaries after this run's.
+      - name: Cancel older release runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?per_page=30" \
+            --jq ".workflow_runs[] | select(.status != \"completed\" and .id < $GITHUB_RUN_ID) | .id" |
+          while read -r id; do
+            echo "Cancelling the older Release CI run $id"
+            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$id/cancel" ||
+              echo "::warning::Could not cancel the older Release CI run $id"
+          done
+
       - name: Checkout repository
         uses: actions/checkout@v6
 
@@ -159,8 +174,37 @@ jobs:
             codesign -d --entitlements /dev/stdout target/${{ matrix.target }}/release/$bin
           done
 
+      # The same guard for runs that are re-run: a job of a run that is no longer the
+      # newest (re-run by hand, or still waiting when a newer run started) builds an
+      # older commit and must not put its binaries over the newer ones.
+      - name: Newest release run
+        id: newest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          newest=
+          for try in 1 2 3; do
+            if id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?per_page=1" \
+                --jq '.workflow_runs[0].id') && [[ "$id" =~ ^[0-9]+$ ]]; then
+              newest=$id
+              break
+            fi
+            sleep $((try * 10))
+          done
+          if [ -z "$newest" ]; then
+            echo "::error::Could not read the Release CI runs; re-run this job"
+            exit 1
+          fi
+          if [ "$newest" = "$GITHUB_RUN_ID" ]; then
+            echo "upload=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Release CI run $newest is newer than this one, so this job uploads nothing"
+            echo "upload=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Release
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-latest' && steps.newest.outputs.upload == 'true'
         uses: softprops/action-gh-release@v3
         with:
           name: ${{ matrix.target }}
@@ -174,7 +218,7 @@ jobs:
             LICENSE
 
       - name: Release
-        if: matrix.os != 'windows-latest'
+        if: matrix.os != 'windows-latest' && steps.newest.outputs.upload == 'true'
         uses: softprops/action-gh-release@v3
         with:
           name: ${{ matrix.target }}
