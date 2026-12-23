@@ -4,6 +4,7 @@ version = "2.7.0"
 edition = "2024"
 authors = ["Tunglies"]
 license = "GPL-3.0"
+publish = false
 
 [lib]
 name = "sloth_clash_service_ipc"

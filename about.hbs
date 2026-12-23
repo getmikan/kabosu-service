@@ -1,0 +1,25 @@
+Third-party notices: the Kabosu service
+================================================================================
+
+The Kabosu service (sloth-clash-service, sloth-clash-service-install and
+sloth-clash-service-uninstall) is built with the Rust crates listed below and
+the Rust standard library. The license of each crate follows the list; crates
+with the same license text share one copy of it. The notices of the standard
+library come after the crates'. The source of each crate is on crates.io, but
+for clash_verge_logger, which is at
+https://github.com/clash-verge-rev/clash-verge-logger.
+
+{{#each crates}}
+{{package.name}} {{package.version}}
+{{/each}}
+{{#each licenses}}
+
+
+================================================================================
+{{#each used_by}}
+{{crate.name}} {{crate.version}}
+{{/each}}
+================================================================================
+
+{{{text}}}
+{{/each}}

@@ -1,0 +1,32 @@
+# The licenses cargo about takes for the crates the service is built from (notices.py); a
+# crate under another one fails the release until it is read and added here. Where a crate
+# offers a choice, the first one of this list is taken.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "0BSD",
+    "BSL-1.0",
+    "GPL-3.0",
+]
+# The targets of release.yml; crates of other platforms are left out.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "i686-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "i686-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "armv7-unknown-linux-gnueabihf",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# The service itself (publish = false) is under its own LICENSE, released next to it.
+private = { ignore = true }
