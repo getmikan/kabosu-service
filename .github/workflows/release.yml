@@ -8,7 +8,34 @@ on:
 permissions: write-all
 
 jobs:
+  # The licenses of the crates and the Rust standard library the binaries are built from
+  # want their notices to go with every copy: each release gets the file next to them.
+  notices:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+
+      - name: Third-party notices
+        run: python3 scripts/notices.py THIRD-PARTY-NOTICES.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notices
+          path: THIRD-PARTY-NOTICES.txt
+          if-no-files-found: error
+
   release-update:
+    needs: notices
     strategy:
       fail-fast: false
       matrix:
@@ -38,6 +65,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+
+      - name: Third-party notices
+        uses: actions/download-artifact@v4
+        with:
+          name: notices
 
       - name: Install Rust
         if: matrix.os != 'ubuntu-latest'
@@ -138,6 +170,8 @@ jobs:
             target/${{ matrix.target }}/release/sloth-clash-service.exe
             target/${{ matrix.target }}/release/sloth-clash-service-install.exe
             target/${{ matrix.target }}/release/sloth-clash-service-uninstall.exe
+            THIRD-PARTY-NOTICES.txt
+            LICENSE
 
       - name: Release
         if: matrix.os != 'windows-latest'
@@ -150,3 +184,5 @@ jobs:
             target/${{ matrix.target }}/release/sloth-clash-service
             target/${{ matrix.target }}/release/sloth-clash-service-install
             target/${{ matrix.target }}/release/sloth-clash-service-uninstall
+            THIRD-PARTY-NOTICES.txt
+            LICENSE
