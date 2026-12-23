@@ -82,12 +82,13 @@ jobs:
         if: runner.os == 'macOS'
         run: sudo target/release/sloth-clash-service-uninstall --debug
 
+      # Installed with a pin that does not match the mock core: the next step
+      # hands the right pin over the way the Kabosu installer does on upgrade.
       - name: Install service (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $sha = (Get-FileHash "$env:GITHUB_WORKSPACE\\target\\release\\mock_binary.exe" -Algorithm SHA256).Hash.ToLower()
-          & "$env:GITHUB_WORKSPACE\\target\\release\\sloth-clash-service-install.exe" --core-sha256 $sha
+          & "$env:GITHUB_WORKSPACE\\target\\release\\sloth-clash-service-install.exe" --core-sha256 ("0" * 64)
           Start-Sleep -Seconds 2
 
       - name: Verify service (Windows)
@@ -96,6 +97,24 @@ jobs:
         run: |
           $state = sc query sloth_clash_service | Select-String "STATE"
           if ($state -notmatch "RUNNING") { exit 1 }
+
+      # An upgrade with a new core rewrites the pin in the service's registry
+      # Environment and sends paramchange instead of restarting the service,
+      # which would drop the kill switch's filters during the update. The mock
+      # core below starts only if the running service took the new pin.
+      - name: Reload the core pin without a restart (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $sha = (Get-FileHash "$env:GITHUB_WORKSPACE\\target\\release\\mock_binary.exe" -Algorithm SHA256).Hash.ToLower()
+          $before = (Get-CimInstance Win32_Service -Filter "Name='sloth_clash_service'").ProcessId
+          reg.exe add "HKLM\SYSTEM\CurrentControlSet\Services\sloth_clash_service" /v Environment /t REG_MULTI_SZ /d "SLOTH_CLASH_CORE_SHA256=$sha" /f
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          sc.exe control sloth_clash_service paramchange
+          if ($LASTEXITCODE -ne 0) { Write-Error "paramchange refused ($LASTEXITCODE)"; exit 1 }
+          Start-Sleep -Seconds 1
+          $after = (Get-CimInstance Win32_Service -Filter "Name='sloth_clash_service'").ProcessId
+          if ($after -eq 0 -or $after -ne $before) { Write-Error "the service restarted ($before -> $after)"; exit 1 }
 
       - name: Run mock_binary (Windows)
         if: runner.os == 'Windows'

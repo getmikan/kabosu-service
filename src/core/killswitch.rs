@@ -111,9 +111,31 @@ pub fn plan(req: &KillSwitchRequest, core_path: &str, tun_luid: Option<u64>) -> 
 /// switch permits exactly that file (the client cannot name other programs).
 static TRUSTED_CORE_PATH: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
 
-/// Called by the core manager after `validate_core_path` succeeded.
+/// Called by the core manager after `validate_core_path` succeeded. While the
+/// kill switch is on, the filters move to the new core at once: a core bump
+/// arrives as a file of another name (the app names each build by its size),
+/// and after an update the block outlives the app that turned it on, so until
+/// the new app sends the kill switch again nothing else would let the new core
+/// reach its servers. The swap is one transaction: no moment without a block.
 pub async fn remember_core_path(path: &str) {
-    *TRUSTED_CORE_PATH.lock().await = Some(path.to_string());
+    if !swap_trusted(&mut *TRUSTED_CORE_PATH.lock().await, path) {
+        return;
+    }
+    let mut state = STATE.lock().await;
+    let Some(req) = state.request.clone() else {
+        return;
+    };
+    match apply(&mut state, req, path) {
+        Ok(()) => tracing::info!("kill switch moved to the new core {path}"),
+        Err(e) => tracing::warn!("kill switch kept the previous core: {e}"),
+    }
+}
+
+/// Record `path` as the trusted core; true when it is another file than before.
+fn swap_trusted(trusted: &mut Option<String>, path: &str) -> bool {
+    let changed = trusted.as_deref() != Some(path);
+    *trusted = Some(path.to_string());
+    changed
 }
 
 struct State {
@@ -158,6 +180,13 @@ pub async fn enable(req: KillSwitchRequest) -> Result<KillSwitchStatus> {
         bail!("kill switch needs a running core: start the core first");
     };
     let mut state = STATE.lock().await;
+    apply(&mut state, req, &core_path)?;
+    Ok(status_of(&state))
+}
+
+/// Put the filter set for `req` and `core_path` in place of the current one,
+/// in one transaction.
+fn apply(state: &mut State, req: KillSwitchRequest, core_path: &str) -> Result<()> {
     #[cfg(windows)]
     {
         let tun_luid = if req.tun_interface.trim().is_empty() {
@@ -165,7 +194,7 @@ pub async fn enable(req: KillSwitchRequest) -> Result<KillSwitchStatus> {
         } else {
             wfp::interface_luid(req.tun_interface.trim())
         };
-        let rules = plan(&req, &core_path, tun_luid);
+        let rules = plan(&req, core_path, tun_luid);
         if state.engine.is_none() {
             state.engine = Some(wfp::Engine::open()?);
         }
@@ -178,11 +207,11 @@ pub async fn enable(req: KillSwitchRequest) -> Result<KillSwitchStatus> {
             rules.len(),
             state.tun_bound
         );
-        Ok(status_of(&state))
+        Ok(())
     }
     #[cfg(not(windows))]
     {
-        let _ = (&core_path, &req, &mut state);
+        let _ = (state, req, core_path);
         bail!("kill switch is not supported on this platform yet")
     }
 }
@@ -479,6 +508,15 @@ mod tests {
         assert!(prefixes.contains(&(192, 16)));
         assert!(!LAN_V4.iter().any(|(_, p)| *p == 0), "no catch-all range");
         assert!(!LAN_V6.iter().any(|(_, p)| *p == 0), "no catch-all range");
+    }
+
+    #[test]
+    fn only_another_core_file_moves_the_filters() {
+        let mut trusted = None;
+        assert!(swap_trusted(&mut trusted, "C:\\sidecar\\core-100.exe"));
+        assert!(!swap_trusted(&mut trusted, "C:\\sidecar\\core-100.exe"));
+        assert!(swap_trusted(&mut trusted, "C:\\sidecar\\core-200.exe"));
+        assert_eq!(trusted.as_deref(), Some("C:\\sidecar\\core-200.exe"));
     }
 
     #[tokio::test]

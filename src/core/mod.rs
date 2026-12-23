@@ -27,3 +27,5 @@ pub mod egress_guard;
 
 #[cfg(feature = "standalone")]
 pub use server::{run_ipc_server, stop_ipc_server};
+#[cfg(all(feature = "standalone", windows))]
+pub use security::reload_pinned_core_hashes;

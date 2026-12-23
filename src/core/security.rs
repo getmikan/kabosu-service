@@ -25,11 +25,17 @@
 
 use anyhow::{Result, bail};
 use std::path::{Component, Path, PathBuf};
+use std::sync::RwLock;
 
 /// Env var (read from the SYSTEM/root service's own environment) holding one or
 /// more expected core SHA-256 hashes, separated by comma / semicolon / whitespace.
 /// Multiple hashes allow a seamless core bump (old + new both valid).
 const CORE_SHA256_ENV: &str = "SLOTH_CLASH_CORE_SHA256";
+
+/// Pins re-read from the service's registry `Environment` after it started
+/// (`reload_pinned_core_hashes`, on `paramchange`). `None` until then: the
+/// environment the SCM gave the process at start is the source.
+static RELOADED_PINS: RwLock<Option<Vec<String>>> = RwLock::new(None);
 /// Env var listing extra admin-only directories the core may live in (fallback
 /// mode, when no hash is pinned). Platform path separator (`;` win / `:` unix).
 const CORE_ALLOWED_DIRS_ENV: &str = "SLOTH_CLASH_CORE_ALLOWED_DIRS";
@@ -125,13 +131,116 @@ pub fn pinned_log_dir() -> PathBuf {
 }
 
 fn pinned_core_hashes() -> Vec<String> {
-    match std::env::var(CORE_SHA256_ENV) {
-        Ok(v) => v
-            .split([',', ';', ' ', '\t', '\n', '\r'])
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .collect(),
-        Err(_) => Vec::new(),
+    let reloaded = RELOADED_PINS.read().unwrap_or_else(|e| e.into_inner());
+    effective_pins(
+        reloaded.as_deref(),
+        std::env::var(CORE_SHA256_ENV).ok().as_deref(),
+    )
+}
+
+/// Pins reloaded after start win over the start environment, even when the
+/// reloaded value holds none: a restart would read that same value.
+fn effective_pins(reloaded: Option<&[String]>, start_env: Option<&str>) -> Vec<String> {
+    match reloaded {
+        Some(pins) => pins.to_vec(),
+        None => start_env.map(parse_pins).unwrap_or_default(),
+    }
+}
+
+/// The SHA-256 hashes in a pin value; anything else in it is ignored.
+fn parse_pins(value: &str) -> Vec<String> {
+    value
+        .split([',', ';', ' ', '\t', '\n', '\r'])
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect()
+}
+
+/// The pin value among a service `Environment`'s "NAME=VALUE" entries.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pin_value_in<'a>(environment: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    environment.into_iter().find_map(|entry| {
+        let (name, value) = entry.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case(CORE_SHA256_ENV)
+            .then_some(value)
+    })
+}
+
+/// Re-reads the core pins from the service's registry `Environment`, the
+/// value the SCM gives the process at start. The installer rewrites it when an
+/// upgrade brings a new core and sends `paramchange` instead of restarting the
+/// service: a restart would end the kill switch's WFP session, and with it the
+/// block, in the middle of the update. Returns how many pins are in force; on
+/// an error the previous pins stay.
+#[cfg(windows)]
+pub fn reload_pinned_core_hashes() -> Result<usize> {
+    let environment = registry::service_environment()?;
+    let pins = pin_value_in(environment.iter().map(String::as_str))
+        .map(parse_pins)
+        .unwrap_or_default();
+    let count = pins.len();
+    *RELOADED_PINS.write().unwrap_or_else(|e| e.into_inner()) = Some(pins);
+    Ok(count)
+}
+
+/// The strings of a REG_MULTI_SZ value (UTF-16, each ended by a NUL, the list
+/// by an empty one).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn multi_sz_strings(value: &[u16]) -> Vec<String> {
+    value
+        .split(|c| *c == 0)
+        .filter(|s| !s.is_empty())
+        .map(String::from_utf16_lossy)
+        .collect()
+}
+
+#[cfg(windows)]
+mod registry {
+    use super::multi_sz_strings;
+    use anyhow::{Result, bail};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW,
+    };
+
+    const SERVICE_KEY: &str = r"SYSTEM\CurrentControlSet\Services\sloth_clash_service";
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// The service's `Environment` entries; none when the value is missing.
+    pub fn service_environment() -> Result<Vec<String>> {
+        let key = wide(SERVICE_KEY);
+        let name = wide("Environment");
+        let mut buf: Vec<u16> = vec![0; 2048];
+        // The value can grow between the size query and the read: retry then.
+        for _ in 0..3 {
+            let mut size = u32::try_from(buf.len() * 2).unwrap_or(u32::MAX);
+            let rc = unsafe {
+                RegGetValueW(
+                    HKEY_LOCAL_MACHINE,
+                    key.as_ptr(),
+                    name.as_ptr(),
+                    RRF_RT_REG_MULTI_SZ,
+                    null_mut(),
+                    buf.as_mut_ptr().cast(),
+                    &mut size,
+                )
+            };
+            match rc {
+                ERROR_SUCCESS => {
+                    buf.truncate(size as usize / 2);
+                    return Ok(multi_sz_strings(&buf));
+                }
+                ERROR_FILE_NOT_FOUND => return Ok(Vec::new()),
+                ERROR_MORE_DATA => buf = vec![0; (size as usize).div_ceil(2) + 1],
+                other => bail!("reading the service Environment failed: {other}"),
+            }
+        }
+        bail!("the service Environment kept changing while it was read")
     }
 }
 
@@ -285,4 +394,46 @@ fn norm_key(p: &Path) -> String {
         s.pop();
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+
+    #[test]
+    fn pins_keep_only_sha256_hashes() {
+        let pins = parse_pins(&format!("{A}, {B};nothex;{}", &A[..10]));
+        assert_eq!(pins, vec![A.to_string(), B.to_lowercase()]);
+    }
+
+    #[test]
+    fn pin_value_is_found_among_the_service_environment() {
+        let env = ["OTHER=1", &format!("sloth_clash_core_sha256={A},{B}")];
+        assert_eq!(pin_value_in(env), Some(format!("{A},{B}").as_str()));
+        assert_eq!(pin_value_in(["OTHER=1", "SLOTH_CLASH_CORE_SHA256"]), None);
+    }
+
+    #[test]
+    fn multi_sz_splits_on_nuls() {
+        let mut raw: Vec<u16> = "A=1".encode_utf16().collect();
+        raw.push(0);
+        raw.extend("B=2".encode_utf16());
+        raw.extend([0, 0]);
+        assert_eq!(multi_sz_strings(&raw), vec!["A=1", "B=2"]);
+        assert!(multi_sz_strings(&[0, 0]).is_empty());
+    }
+
+    #[test]
+    fn reloaded_pins_replace_the_start_environment() {
+        let start = A.to_string();
+        assert_eq!(effective_pins(None, Some(&start)), vec![A.to_string()]);
+        let reloaded = vec![B.to_lowercase()];
+        assert_eq!(effective_pins(Some(&reloaded), Some(&start)), reloaded);
+        // A reloaded value without a pin is what a restart would read too.
+        assert!(effective_pins(Some(&[]), Some(&start)).is_empty());
+        assert!(effective_pins(None, None).is_empty());
+    }
 }

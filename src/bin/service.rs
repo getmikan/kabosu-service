@@ -20,9 +20,14 @@ use {
         service_control_handler::{self, ServiceControlHandlerResult},
         service_dispatcher,
     },
+    sloth_clash_service_ipc::reload_pinned_core_hashes,
     std::ffi::OsString,
     std::time::Duration,
 };
+
+/// `ERROR_CAN_NOT_COMPLETE`, answered to a `paramchange` that could not be applied.
+#[cfg(windows)]
+const ERROR_CAN_NOT_COMPLETE: u32 = 1003;
 
 // --- Main Entry Points ---
 
@@ -71,6 +76,20 @@ fn run_service() -> platform_lib::Result<()> {
                 let _ = shutdown_tx.blocking_send(());
                 ServiceControlHandlerResult::NoError
             }
+            // The installer has written a new core pin (an upgrade with a new
+            // core) and asks for it to be read in place of a restart, which
+            // would drop the kill switch while the update runs. A failure is
+            // returned to `sc control`, so the installer restarts us instead.
+            ServiceControl::ParamChange => match reload_pinned_core_hashes() {
+                Ok(count) => {
+                    info!("Core pins reloaded from the service environment ({count} pinned).");
+                    ServiceControlHandlerResult::NoError
+                }
+                Err(e) => {
+                    warn!("Could not reload the core pins: {e}");
+                    ServiceControlHandlerResult::Other(ERROR_CAN_NOT_COMPLETE)
+                }
+            },
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
             _ => ServiceControlHandlerResult::NotImplemented,
         }
@@ -81,7 +100,7 @@ fn run_service() -> platform_lib::Result<()> {
     status_handle.set_service_status(ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: ServiceState::Running,
-        controls_accepted: ServiceControlAccept::STOP,
+        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::PARAM_CHANGE,
         exit_code: ServiceExitCode::Win32(0),
         checkpoint: 0,
         wait_hint: Duration::default(),
