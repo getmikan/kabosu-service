@@ -7,6 +7,8 @@ pub use core::{ClashConfig, CoreConfig, IpcCommand, WriterConfig};
 
 #[cfg(feature = "standalone")]
 pub use core::{run_ipc_server, stop_ipc_server};
+#[cfg(all(feature = "standalone", windows))]
+pub use core::reload_pinned_core_hashes;
 
 #[cfg(feature = "client")]
 pub use client::*;
